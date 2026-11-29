@@ -7,6 +7,8 @@ sleeping dispatcher, so nothing here waits on a clock.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import threading
 
 import pytest
 import sqlalchemy as sa
@@ -417,3 +419,56 @@ async def test_a_change_beside_one_the_queue_does_not_show_is_still_announced(se
             await scope.flush()
         await scope.commit()
     assert await _announced(runner)
+
+
+@pytest.mark.parametrize(
+    ("kind", "hanging"),
+    [("apply_bundle", "move"), ("sync_container", "select"), ("fetch_body", "fetch_raw")],
+)
+async def test_a_mailbox_that_hangs_holds_nobody_else_up(
+    service, backend, monkeypatch, kind, hanging
+):
+    """2026-11-29: a body fetch hung on a dead connection inside its transaction, and
+    every bundle page failed on "database is locked" until the service was restarted."""
+    asked, answered = threading.Event(), threading.Event()
+    real = getattr(backend, hanging)
+
+    def hangs(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        asked.set()
+        answered.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(backend, hanging, hangs)
+    if kind == "apply_bundle":
+        _, task_id = await _accepted_bundle(service)
+    else:
+        async with service.scope() as scope:
+            account = await scope.scalar(sa.select(m.Account))
+            subject = (
+                await scope.scalar(sa.select(m.Container.id).where(m.Container.name == "INBOX"))
+                if kind == "sync_container"
+                else await scope.scalar(sa.select(m.Message.id).order_by(m.Message.id))
+            )
+            task, _ = await tasks.enqueue(
+                scope, kind=m.TaskKind(kind), account_id=account.id, subject_id=subject
+            )
+            await scope.commit()
+            task_id = task.id
+
+    running = asyncio.create_task(worker.run_all_pending(service))
+    try:
+        assert await asyncio.to_thread(asked.wait, 5), "the mailbox was never asked"
+
+        def another_writer() -> None:
+            path = service.config.database_url.removeprefix("sqlite:///")
+            with sqlite3.connect(path, timeout=0.5, isolation_level=None) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("ROLLBACK")
+
+        await asyncio.to_thread(another_writer)
+    finally:
+        answered.set()
+        await running
+
+    async with service.scope() as scope:
+        assert (await scope.get(m.Task, task_id)).status is m.TaskStatus.done

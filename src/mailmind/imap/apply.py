@@ -13,13 +13,12 @@ like everything else — this module is still reached only from the review flow,
 is still no way to it from the agent surface.
 
 The orchestration runs on the event loop; each blocking IMAP call is a dip into a thread
-via :func:`asyncio.to_thread`, and only plain data crosses that line — the ORM rows stay
-on the loop.
+through :meth:`~mailmind.db.scope.TenantScope.outside`, and only plain data crosses that
+line — the ORM rows stay on the loop.
 """
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 
 import sqlalchemy as sa
@@ -53,16 +52,15 @@ async def apply_bundle(
     backend: MailBackend,
     *,
     trash_container: m.Container | None = None,
-    checkpoint=None,  # noqa: ANN001 - async () -> None, usually scope.commit
     should_stop=None,  # noqa: ANN001 - () -> bool
     on_item=None,  # noqa: ANN001 - (done: int, total: int) -> None
 ) -> list[m.ApplyAttempt]:
     """Apply what is still accepted, one committed item at a time.
 
-    ``checkpoint`` (usually ``scope.commit``) runs after the target folder is ensured
-    and after every item, so the write lock is held per item and a run cut short —
-    crash, shutdown via ``should_stop``, an unreachable mailbox — leaves every finished
-    item durable.  The bundle stays ``accepted`` until the final rollup, and the rollup
+    It commits on the way in, after the target folder is ensured and after every item,
+    so no transaction is open while the mailbox is asked and a run cut short — crash,
+    shutdown via ``should_stop``, an unreachable mailbox — leaves every finished item
+    durable.  The bundle stays ``accepted`` until the final rollup, and the rollup
     counts item *statuses* rather than this run's attempts, so a resumed run reports the
     whole truth rather than its own half.
     """
@@ -77,18 +75,18 @@ async def apply_bundle(
         )
 
     ordered = _in_order(bundle)
+    await scope.commit()
     if ordered:
         # Only once there is something to put in it.  A bundle whose every item died
         # between acceptance and here should leave no trace, and a folder nothing was
         # ever moved into is a trace.
         await _ensure_target_exists(scope, bundle, backend)
-        if checkpoint is not None:
-            await checkpoint()
+        await scope.commit()
 
     attempts = []
     for done, suggestion in enumerate(ordered):
         if should_stop is not None and should_stop():
-            # Interrupted, not finished: everything checkpointed stays, the bundle
+            # Interrupted, not finished: everything committed stays, the bundle
             # stays accepted, and the caller decides what "interrupted" means.
             return attempts
         attempts.append(
@@ -96,10 +94,9 @@ async def apply_bundle(
                 scope, bundle, suggestion, backend, trash_container=trash_container
             )
         )
-        if checkpoint is not None:
-            await checkpoint()
         if on_item is not None:
             on_item(done + 1, len(ordered))
+        await scope.commit()
 
     counts = _rollup(bundle)
     if not attempts and counts["applied"] == 0:
@@ -190,7 +187,7 @@ async def _ensure_target_exists(
         return
 
     try:
-        info = await asyncio.to_thread(backend.create_container, target.name)
+        info = await scope.outside(backend.create_container, target.name)
     except MailboxUnhealthy as exc:
         raise NotApplicable(
             f"the folder {target.name} could not be created: {exc}. Nothing was done to "
@@ -246,7 +243,7 @@ async def _apply_one(
         # checked against may be older than the mailbox.  Looking at the server directly
         # narrows the window; it does not close it, which is why the guarantee reported
         # below is still best effort.
-        observed = await asyncio.to_thread(
+        observed = await scope.outside(
             backend.fetch_envelopes, source.name, [suggestion.premise_uid]
         )
         if not observed:
@@ -278,7 +275,7 @@ async def _apply_one(
     # Plain values only from here down: `_perform` runs in a thread, and ORM rows do not.
     target = bundle.target_container
     try:
-        result = await asyncio.to_thread(
+        result = await scope.outside(
             _perform,
             backend,
             bundle.operation,
@@ -340,8 +337,8 @@ def _perform(
 ) -> StoreResult:
     """One operation against the server, as a single dip.
 
-    Deliberately sync, and called through :func:`asyncio.to_thread`: everything here is
-    backend calls and plain data, so the whole exchange — for a discard, the
+    Deliberately sync, and called through :meth:`~mailmind.db.scope.TenantScope.outside`:
+    everything here is backend calls and plain data, so the whole exchange — for a discard, the
     select-then-list-then-delete sequence — happens off the loop in one go.
     """
     if operation in (m.Operation.add_flag, m.Operation.remove_flag):

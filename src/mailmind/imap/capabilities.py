@@ -12,7 +12,6 @@ would turn conditional applies into best-effort ones without anybody noticing.
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 
 import attrs
@@ -46,7 +45,8 @@ async def probe_account(
     and assessed is worth more than one that goes dark, and nothing is applied against an
     account that is not ``ok`` anyway.
     """
-    offered = {c.upper() for c in await asyncio.to_thread(backend.capabilities)}
+    await scope.commit()
+    offered = {c.upper() for c in await scope.outside(backend.capabilities)}
     now = dt.datetime.now(dt.UTC)
 
     declared_rows = await scope.all(

@@ -73,7 +73,9 @@ async def world(scope, backend):
     await scope.flush()
 
     uids = {name: backend.add_message("INBOX", raw) for name, raw in CORPUS.items()}
+    await scope.commit()
     await probe_account(scope, account, backend)
+    await scope.commit()
     containers = {c.name: c for c in await sync.discover_containers(scope, account, backend)}
     await sync.sync_container(scope, account, containers["INBOX"], backend)
     await scope.commit()

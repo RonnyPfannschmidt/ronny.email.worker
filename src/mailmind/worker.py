@@ -396,7 +396,6 @@ async def _execute_apply(service, scope, task, stopping, hub) -> None:  # noqa: 
                 bundle,
                 backend,
                 trash_container=trash,
-                checkpoint=scope.commit,
                 should_stop=stopping.is_set,
                 on_item=on_item,
             )
@@ -437,7 +436,7 @@ async def _execute_sync_account(service, scope, task, stopping, hub) -> None:  #
                 for c in await sync.discover_containers(scope, account, backend)
                 if c.selectable
             ]
-            expected = await asyncio.to_thread(
+            expected = await scope.outside(
                 sync.messages_to_read, folders, backend, force_full=False
             )
             progress = TaskProgress(service, task.id, hub, expected)

@@ -18,7 +18,8 @@ carrying somebody else's.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -51,6 +52,37 @@ class ReadOnlyScope(Exception):
 
 #: Key marking a session as read-only in ``Session.info``.
 READONLY_KEY = "mailmind_readonly"
+
+#: Key noting, in ``Session.info``, that the open transaction has written something.
+WROTE_KEY = "mailmind_wrote"
+
+
+class WritesPending(Exception):
+    """A scope was about to wait on the mailbox with writes not yet committed.
+
+    The transaction they are in holds SQLite's write lock for as long as the mailbox
+    takes, and every other writer waits on it: on 2026-11-29 a fetch on a dead connection
+    made every review page fail.  Committing them here would make it a decision about
+    what has to be durable before the mailbox is asked, taken in the wrong place."""
+
+
+@event.listens_for(Session, "after_flush")
+def _note_flush(session: Session, flush_context: Any) -> None:
+    # A flush runs for an attribute set to the value it had, and writes nothing.
+    if session.new or session.deleted or any(session.is_modified(o) for o in session.dirty):
+        session.info[WROTE_KEY] = True
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _note_bulk_write(state: Any) -> None:
+    if state.is_insert or state.is_update or state.is_delete:
+        state.session.info[WROTE_KEY] = True
+
+
+@event.listens_for(Session, "after_commit")
+@event.listens_for(Session, "after_rollback")
+def _forget_writes(session: Session) -> None:
+    session.info.pop(WROTE_KEY, None)
 
 
 @event.listens_for(Session, "do_orm_execute")
@@ -134,6 +166,32 @@ class TenantScope:
 
     async def rollback(self) -> None:
         await self.session.rollback()
+
+    async def outside(self, call: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        """``call`` in a thread, with no transaction open while it runs: how the mailbox
+        is asked anything.
+
+        The transaction so far only read, so it ends here; one that wrote raises
+        :class:`WritesPending` instead.
+        """
+        session = self.session
+        pending = sorted(
+            {
+                type(each).__name__
+                for each in [
+                    *session.new,
+                    *session.deleted,
+                    *(each for each in session.dirty if session.is_modified(each)),
+                ]
+            }
+        )
+        if pending or session.info.get(WROTE_KEY):
+            raise WritesPending(
+                f"{getattr(call, '__qualname__', call)}: commit what this transaction "
+                f"wrote ({', '.join(pending) or 'flushed'}) before asking the mailbox"
+            )
+        await session.commit()
+        return await asyncio.to_thread(call, *args, **kwargs)
 
     async def get(self, entity: type, ident: Any) -> Any:
         return await self.session.get(entity, ident)
