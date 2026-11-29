@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.13"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -529,11 +529,11 @@ wheels = [
 
 [[package]]
 name = "imapclient"
-version = "3.1.0"
+version = "4.3.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/58/79/8138f8c91e791f49cf4c2269b1eaaaddb93013d162e92ddc249b84d38105/imapclient-3.1.0.tar.gz", hash = "sha256:b0413a516ffcc4b4d69f2c611c0e95da57968edf5a5c78ac82d1bf882305facc", size = 199675, upload-time = "2026-01-17T18:50:12.186Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ad/d1/32440f5e80d5b7bff1c56c5f6d37bd7d78d045a05cef64d6325ca88dd94b/imapclient-4.3.0.tar.gz", hash = "sha256:71c9cb3e8ee0835bcae79b49c9059ef26901a308c94261f7a7002bd76ada5ad8", size = 74087, upload-time = "2026-11-17T17:43:34.032Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8a/a8/a0f86ed51f792d9e6afcc062db2766033be7d1028d1fd5deaf38b075430a/imapclient-3.1.0-py2.py3-none-any.whl", hash = "sha256:34c192ffe82936e940a998ac89c474296942cd7c4f6c208f0fccfcd972946038", size = 182536, upload-time = "2026-01-17T18:49:09.105Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/69/000aac3d3da7ec9cca0648c29fc4db2a139908ac4d427894936d7cefba91/imapclient-4.3.0-py3-none-any.whl", hash = "sha256:8341a0db668ab0aa5aad4b0526d059d0e21f03b0a943c4bb6d01083518eaaed2", size = 56787, upload-time = "2026-11-17T17:43:32.868Z" },
 ]
 
 [[package]]
@@ -695,7 +695,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.1" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "greenlet", specifier = ">=3" },
-    { name = "imapclient", specifier = ">=3.0" },
+    { name = "imapclient", specifier = ">=4.3" },
     { name = "jinja2", specifier = ">=3.1" },
     { name = "keyring", marker = "extra == 'secrets'", specifier = ">=25" },
     { name = "mcp", specifier = ">=1.2" },

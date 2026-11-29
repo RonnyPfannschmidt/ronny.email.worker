@@ -7,12 +7,13 @@ modseqs and — importantly — which guarantee an operation actually obtained.
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from imapclient import IMAPClient
-from imapclient.exceptions import IMAPClientError
-from imapclient.imapclient import join_message_ids, seq_to_parenstr
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError
+from imapclient.imapclient import SocketTimeout, join_message_ids, seq_to_parenstr
 from imapclient.response_parser import parse_fetch_response
 
 from mailmind.config import AccountConfig, ConfigError
@@ -29,6 +30,18 @@ from mailmind.imap.backend import (
 #: Enough to identify, group and assess a message without pulling its body.
 ENVELOPE_ITEMS = ["UID", "FLAGS", "INTERNALDATE", "RFC822.SIZE", "BODY.PEEK[HEADER]"]
 _HEADER_KEY = b"BODY[HEADER]"
+
+#: A healthy server answers a command within a second or two and streams a long FETCH
+#: without pausing, so a socket silent for longer belongs to a connection that has died:
+#: a laptop that changed networks, a NAT that forgot it.  Left to the kernel, noticing
+#: that takes many minutes.
+TIMEOUT = SocketTimeout(connect=5.0, read=5.0)
+#: The waits before each new connection once one has died under a command.
+BACKOFF = (0.5, 2.0)
+#: How a dead connection arrives: imaplib turns socket errors into ``abort``, which is
+#: also an ``IMAPClientError`` — so it is caught first, or it reads as the server
+#: refusing the command.
+_LOST = (IMAPClientAbortError, OSError)
 
 
 def _text(value: Any) -> str:
@@ -56,35 +69,94 @@ class ImapBackend:
     folder, so a connection is used by one worker at a time.
     """
 
-    def __init__(self, account: AccountConfig) -> None:
+    def __init__(
+        self,
+        account: AccountConfig,
+        *,
+        timeout: SocketTimeout = TIMEOUT,
+        backoff: tuple[float, ...] = BACKOFF,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._account = account
+        self._timeout = timeout
+        self._backoff = backoff
+        self._sleep = sleep
         self._selected: str | None = None
         self._readonly = True
+        self._client: IMAPClient | None = None
         try:
-            password = account.login.resolve()
+            self._password = account.login.resolve()
         except ConfigError as exc:
             raise MailboxUnhealthy(f"the password could not be read: {exc}") from exc
         try:
-            self._client = IMAPClient(account.host, port=account.port, ssl=account.use_ssl)
-        except (IMAPClientError, OSError) as exc:
+            self._connect()
+        except _LOST as exc:
             # A refused connection, a name that does not resolve, a certificate that does
-            # not cover the host asked for: all OSError, none of them a fault in this
-            # process, and all of them things the person is told rather than shown a
-            # traceback of.
+            # not cover the host asked for: none of them a fault in this process, and all
+            # of them things the person is told rather than shown a traceback of.
             raise MailboxUnhealthy(
                 f"cannot reach {account.host}:{account.port}: {exc}"
             ) from exc
+
+    def _connect(self) -> None:
+        account = self._account
+        client = IMAPClient(
+            account.host, port=account.port, ssl=account.use_ssl, timeout=self._timeout
+        )
         try:
-            self._client.login(account.login.username, password)
+            client.login(account.login.username, self._password)
+        except IMAPClientAbortError:
+            raise
         except IMAPClientError as exc:
             raise MailboxUnhealthy(f"login failed: {exc}") from exc
-        self._caps = frozenset(_text(c).upper() for c in self._client.capabilities())
+        self._caps = frozenset(_text(c).upper() for c in client.capabilities())
         if "ENABLE" in self._caps and "CONDSTORE" in self._caps:
             # Without this the server is not obliged to report HIGHESTMODSEQ or MODSEQ,
             # and change detection silently degrades to comparing flags.
             try:
-                self._client.enable("CONDSTORE")
+                client.enable("CONDSTORE")
+            except IMAPClientAbortError:
+                raise
             except IMAPClientError:
+                pass
+        if self._selected is not None:
+            # A new connection has nothing selected; the command about to be sent again
+            # assumes the folder the old one had.
+            try:
+                client.select_folder(self._selected, readonly=self._readonly)
+            except IMAPClientAbortError:
+                raise
+            except IMAPClientError as exc:
+                raise IdentityLost(f"cannot select {self._selected!r}: {exc}") from exc
+        self._client = client
+
+    def _io(self, command: str, *args: Any, resend: bool = True, **kwargs: Any) -> Any:
+        """One command, on a new connection if the one it went out on has died.
+
+        Sent again only when ``resend``: a write whose answer never came may still have
+        happened on the server, so it is reported and left to whoever reads the mailbox
+        next, never repeated.
+        """
+        for wait in (*self._backoff, None):
+            try:
+                if self._client is None:
+                    self._connect()
+                return getattr(self._client, command)(*args, **kwargs)
+            except _LOST as exc:
+                self._drop()
+                if not resend or wait is None:
+                    raise MailboxUnhealthy(
+                        f"lost the connection to {self._account.host} during {command}: {exc}"
+                    ) from exc
+                self._sleep(wait)
+        raise AssertionError("unreachable")
+
+    def _drop(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            try:
+                client.shutdown()
+            except Exception:  # noqa: BLE001 — it is already dead
                 pass
 
     # ------------------------------------------------------------------ reading
@@ -94,7 +166,7 @@ class ImapBackend:
 
     def list_containers(self) -> list[ContainerInfo]:
         out = []
-        for flags, delimiter, name in self._client.list_folders():
+        for flags, delimiter, name in self._io("list_folders"):
             flag_names = {_text(f).lower() for f in flags}
             out.append(
                 ContainerInfo(
@@ -108,7 +180,7 @@ class ImapBackend:
 
     def select(self, container: str, *, readonly: bool = True) -> SelectInfo:
         try:
-            response = self._client.select_folder(container, readonly=readonly)
+            response = self._io("select_folder", container, readonly=readonly)
         except IMAPClientError as exc:
             raise IdentityLost(f"cannot select {container!r}: {exc}") from exc
         self._selected, self._readonly = container, readonly
@@ -125,13 +197,13 @@ class ImapBackend:
         self, container: str, uids: list[int] | None = None
     ) -> list[MessageInfo]:
         self._ensure_selected(container)
-        target = uids if uids is not None else self._client.search(["ALL"])
+        target = uids if uids is not None else self._io("search", ["ALL"])
         if not target:
             return []
         items = list(ENVELOPE_ITEMS)
         if "CONDSTORE" in self._caps:
             items.append("MODSEQ")
-        result = self._client.fetch(target, items)
+        result = self._io("fetch", target, items)
         return [self._info(uid, data) for uid, data in result.items()]
 
     def fetch_changed_since(self, container: str, modseq: int) -> list[MessageInfo]:
@@ -140,8 +212,8 @@ class ImapBackend:
                 "fetch_changed_since needs CONDSTORE, which this server does not offer"
             )
         self._ensure_selected(container)
-        result = self._client.fetch(
-            "1:*", ENVELOPE_ITEMS + ["MODSEQ"], modifiers=[f"CHANGEDSINCE {modseq}"]
+        result = self._io(
+            "fetch", "1:*", ENVELOPE_ITEMS + ["MODSEQ"], modifiers=[f"CHANGEDSINCE {modseq}"]
         )
         return [self._info(uid, data) for uid, data in result.items()]
 
@@ -156,7 +228,7 @@ class ImapBackend:
         counts = {}
         for name in containers:
             try:
-                counts[name] = int(self._client.folder_status(name, ["MESSAGES"])[b"MESSAGES"])
+                counts[name] = int(self._io("folder_status", name, ["MESSAGES"])[b"MESSAGES"])
             except IMAPClientError:
                 # A folder that will not answer is one the sync is about to have an
                 # opinion about. Not here.
@@ -165,11 +237,11 @@ class ImapBackend:
 
     def all_uids(self, container: str) -> list[int]:
         self._ensure_selected(container)
-        return sorted(int(uid) for uid in self._client.search(["ALL"]))
+        return sorted(int(uid) for uid in self._io("search", ["ALL"]))
 
     def fetch_raw(self, container: str, uid: int) -> bytes:
         self._ensure_selected(container)
-        result = self._client.fetch([uid], ["BODY.PEEK[]"])
+        result = self._io("fetch", [uid], ["BODY.PEEK[]"])
         if uid not in result:
             raise IdentityLost(f"uid {uid} is no longer in {container!r}")
         return result[uid].get(b"BODY[]", b"")
@@ -196,9 +268,9 @@ class ImapBackend:
                     return StoreResult(False, "conditional", detail or "message changed")
                 return StoreResult(True, "conditional")
             if add:
-                self._client.add_flags([uid], list(flags))
+                self._io("add_flags", [uid], list(flags), resend=False)
             else:
-                self._client.remove_flags([uid], list(flags))
+                self._io("remove_flags", [uid], list(flags), resend=False)
         except IMAPClientError as exc:
             return StoreResult(False, "conditional" if conditional else "best_effort", str(exc))
         return StoreResult(True, "best_effort")
@@ -219,12 +291,14 @@ class ImapBackend:
         # ``UID STORE <set> (UNCHANGEDSINCE n) +FLAGS (\Seen)``, which is what RFC 7162
         # asks for.
         op = b"(UNCHANGEDSINCE %d) %s" % (unchanged_since, command)
-        data = self._client._command_and_check(  # noqa: SLF001
+        data = self._io(
+            "_command_and_check",
             "store",
             join_message_ids([uid]),
             op,
             seq_to_parenstr(flags),
             uid=True,
+            resend=False,
         )
         for code in self._client._imap.untagged_responses.get("OK", []):  # noqa: SLF001
             if b"MODIFIED" in (code if isinstance(code, bytes) else str(code).encode()):
@@ -261,17 +335,17 @@ class ImapBackend:
                 return StoreResult(False, "best_effort", "flags moved")
         try:
             if "MOVE" in self._caps:
-                self._client.move([uid], destination)
+                self._io("move", [uid], destination, resend=False)
             else:
-                self._client.copy([uid], destination)
-                self._client.add_flags([uid], [r"\Deleted"])
+                self._io("copy", [uid], destination, resend=False)
+                self._io("add_flags", [uid], [r"\Deleted"], resend=False)
         except IMAPClientError as exc:
             return StoreResult(False, "best_effort", str(exc))
         return StoreResult(True, "best_effort")
 
     def create_container(self, name: str) -> ContainerInfo:
         try:
-            self._client.create_folder(name)
+            self._io("create_folder", name, resend=False)
         except IMAPClientError as exc:
             # A server that already has it says NO, and says so in its own words — every
             # server differently.  Rather than pattern-match prose, ask what is there: if
@@ -283,7 +357,7 @@ class ImapBackend:
         try:
             # A folder nothing is subscribed to is invisible in clients that honour
             # subscriptions, which would make an accepted move look like it did nothing.
-            self._client.subscribe_folder(name)
+            self._io("subscribe_folder", name, resend=False)
         except IMAPClientError:
             # Subscription is a convenience, and a server that has no opinion about it
             # has still made the folder.
@@ -297,17 +371,19 @@ class ImapBackend:
 
     def delete_container(self, name: str) -> None:
         try:
-            self._client.unsubscribe_folder(name)
+            self._io("unsubscribe_folder", name, resend=False)
         except IMAPClientError:
             pass
         try:
-            self._client.delete_folder(name)
+            self._io("delete_folder", name, resend=False)
         except IMAPClientError as exc:
             raise MailboxUnhealthy(f"cannot delete {name!r}: {exc}") from exc
         if self._selected == name:
             self._selected = None
 
     def close(self) -> None:
+        if self._client is None:
+            return
         try:
             self._client.logout()
         except Exception:  # noqa: BLE001 — closing a broken connection is not an error

@@ -16,7 +16,7 @@ dependencies = [
     # sqlalchemy's asyncio support bridges to sync ORM internals through greenlet.
     "greenlet>=3",
     "alembic>=1.13",
-    "imapclient>=3.0",
+    "imapclient>=4.3",
     "mcp>=1.2",
     "fastapi>=0.115",
     "uvicorn>=0.34",
