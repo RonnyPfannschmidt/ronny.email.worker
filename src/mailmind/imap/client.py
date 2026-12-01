@@ -218,8 +218,13 @@ class ImapBackend:
                 "fetch_changed_since needs CONDSTORE, which this server does not offer"
             )
         self._ensure_selected(container)
+        # Asked for by UID rather than as `1:*`: imapclient keeps only the answers for the
+        # messages it can name, and it cannot read a range.
+        changed = self._io("search", ["MODSEQ", str(modseq)])
+        if not changed:
+            return []
         result = self._io(
-            "fetch", "1:*", ENVELOPE_ITEMS + ["MODSEQ"], modifiers=[f"CHANGEDSINCE {modseq}"]
+            "fetch", changed, ENVELOPE_ITEMS + ["MODSEQ"], modifiers=[f"CHANGEDSINCE {modseq}"]
         )
         return [self._info(uid, data) for uid, data in result.items()]
 
