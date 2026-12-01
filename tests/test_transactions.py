@@ -2,7 +2,8 @@
 
 One pooled engine; writers serialized with `BEGIN IMMEDIATE`; readers begun DEFERRED so
 under WAL they neither wait on a long write nor make one wait; a read-only scope that
-tries to write is refused loudly; and no sync transaction outlives one fetch batch.
+tries to write is refused loudly; no sync transaction outlives one fetch batch; and no
+transaction is open while the mailbox is asked anything.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import pytest
 import sqlalchemy as sa
 
 from mailmind.db import models as m
-from mailmind.db.scope import ReadOnlyScope
+from mailmind.db.scope import ReadOnlyScope, WritesPending
 from mailmind.imap import sync
 
 
@@ -84,3 +85,13 @@ async def test_no_sync_transaction_outlives_a_batch(scope, world, backend, monke
 
     survived = await scope.scalar(sa.select(sa.func.count()).select_from(m.Message))
     assert survived >= sync.FETCH_BATCH, "the finished batches were thrown away"
+
+
+async def test_the_mailbox_is_not_asked_with_writes_pending(scope, world):
+    """Committing them on the way would decide what has to be durable before the
+    mailbox answers, somewhere other than where they were written."""
+    world["account"].health_detail = "edited"
+    with pytest.raises(WritesPending, match="Account"):
+        await scope.outside(lambda: None)
+    await scope.commit()
+    assert await scope.outside(lambda: "asked") == "asked"

@@ -363,7 +363,7 @@ def sync(ctx: click.Context, account_name: str | None, force_full: bool) -> None
                         for c in await sync_module.discover_containers(scope, account, backend)
                         if c.selectable
                     ]
-                    expected = await asyncio.to_thread(
+                    expected = await scope.outside(
                         sync_module.messages_to_read, folders, backend, force_full=force_full
                     )
                     with sync_display(len(folders), expected) as display:

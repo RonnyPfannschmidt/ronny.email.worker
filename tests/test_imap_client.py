@@ -8,8 +8,11 @@ case the server felt like using.
 from __future__ import annotations
 
 import socket
+import threading
+import time
 
 import pytest
+from imapclient.imapclient import SocketTimeout
 
 from mailmind.config import AccountConfig, Login
 from mailmind.imap.backend import SPECIAL_USE, TRASH, MailboxUnhealthy
@@ -50,9 +53,9 @@ def test_the_spelling_the_client_produces_is_the_one_the_applier_looks_for():
 def test_a_host_that_cannot_be_reached_is_unhealthy_rather_than_a_traceback(monkeypatch):
     """A refused connection, a name that does not resolve, a certificate for another host.
 
-    All of them arrive as OSError from the constructor, and all of them mean the mailbox
-    cannot be reached — which the review UI turns into a banner. Before, it was a 500 and
-    a stack trace in a journal.
+    All of them arrive as OSError on connecting, and all of them mean the mailbox cannot
+    be reached — which the review UI turns into a banner. Before, it was a 500 and a stack
+    trace in a journal.
     """
     monkeypatch.setenv("X", "not-the-password")
     with socket.socket() as probe:  # a port nothing is listening on
@@ -66,9 +69,21 @@ def test_a_host_that_cannot_be_reached_is_unhealthy_rather_than_a_traceback(monk
         use_ssl=False,
         login=Login(username="u", password="env://X"),
     )
+    backend = ImapBackend(account, backoff=(0,))
     with pytest.raises(MailboxUnhealthy) as unreachable:
-        ImapBackend(account)
+        backend.capabilities()
     assert f"cannot reach 127.0.0.1:{port}" in str(unreachable.value)
+
+
+def test_building_a_backend_does_not_wait_on_the_mailbox(server):
+    """It is built on the event loop, sometimes inside a transaction; connecting waits on
+    the network, so it happens with the first command, in the thread that command runs in."""
+    mailbox = server()
+    backend = ImapBackend(mailbox.account(), **QUICK)
+    assert mailbox.seen == []
+
+    assert "IMAP4REV1" in backend.capabilities()
+    assert (1, "LOGIN") in mailbox.seen
 
 
 def test_a_password_that_cannot_be_read_is_unhealthy_too(monkeypatch):
@@ -82,3 +97,117 @@ def test_a_password_that_cannot_be_read_is_unhealthy_too(monkeypatch):
     with pytest.raises(MailboxUnhealthy) as unreadable:
         ImapBackend(account)
     assert "the password could not be read" in str(unreadable.value)
+
+
+class Server:
+    """Just enough IMAP to log in, list and create, over plain TCP on localhost.
+
+    ``silent`` names the commands it stops answering, and on which connections (counted
+    from 1): what a dead link looks like from this end, where the bytes go out and nothing
+    ever comes back.
+    """
+
+    def __init__(self, silent: dict[str, set[int]]) -> None:
+        self.silent = silent
+        self.seen: list[tuple[int, str]] = []
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
+        self._connections = 0
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                connection, _ = self._listener.accept()
+            except OSError:
+                return
+            self._connections += 1
+            threading.Thread(
+                target=self._serve, args=(connection, self._connections), daemon=True
+            ).start()
+
+    def _serve(self, connection: socket.socket, number: int) -> None:
+        with connection, connection.makefile("rb") as lines:
+            connection.sendall(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")
+            for line in lines:
+                tag, command = line.split()[:2]
+                command = command.decode().upper()
+                self.seen.append((number, command))
+                if number in self.silent.get(command, ()):
+                    continue
+                if command == "CAPABILITY":
+                    connection.sendall(b"* CAPABILITY IMAP4rev1\r\n")
+                if command == "LIST":
+                    connection.sendall(b'* LIST () "/" INBOX\r\n')
+                connection.sendall(tag + b" OK done\r\n")
+
+    def close(self) -> None:
+        self._listener.close()
+
+    def account(self) -> AccountConfig:
+        return AccountConfig(
+            name="scripted",
+            host="127.0.0.1",
+            port=self.port,
+            use_ssl=False,
+            login=Login(username="u", password="env://X"),
+        )
+
+
+@pytest.fixture
+def server(monkeypatch):
+    monkeypatch.setenv("X", "secret")
+    servers = []
+
+    def start(**silent: set[int]) -> Server:
+        servers.append(Server(silent))
+        return servers[-1]
+
+    yield start
+    for each in servers:
+        each.close()
+
+
+QUICK = {"timeout": SocketTimeout(connect=1, read=0.3), "backoff": (0, 0)}
+
+
+def test_a_read_on_a_connection_gone_silent_is_sent_again_on_a_new_one(server):
+    mailbox = server(LIST={1})
+    backend = ImapBackend(mailbox.account(), **QUICK)
+
+    assert [info.name for info in backend.list_containers()] == ["INBOX"]
+    assert mailbox.seen.count((1, "LIST")) == 1
+    assert (2, "LIST") in mailbox.seen
+
+
+def test_a_mailbox_that_never_answers_is_unhealthy_within_seconds(server):
+    """The 500s of 2026-11-29: a fetch on a dead connection waited for the kernel to
+    give up on it, minutes, and held the database's write lock all the while."""
+    mailbox = server(LIST={1, 2, 3, 4})
+    backend = ImapBackend(mailbox.account(), **QUICK)
+
+    started = time.monotonic()
+    with pytest.raises(MailboxUnhealthy, match="lost the connection"):
+        backend.list_containers()
+    assert time.monotonic() - started < 3
+    assert mailbox.seen.count((3, "LIST")) == 1
+
+
+def test_a_write_whose_answer_never_came_is_not_sent_again(server):
+    """It may have happened: a second CREATE, MOVE or STORE could do it twice."""
+    mailbox = server(CREATE={1})
+    backend = ImapBackend(mailbox.account(), **QUICK)
+
+    with pytest.raises(MailboxUnhealthy, match="lost the connection"):
+        backend.create_container("Archive")
+    assert [seen for seen in mailbox.seen if seen[1] == "CREATE"] == [(1, "CREATE")]
+
+
+def test_a_timeout_while_selecting_is_not_a_folder_that_is_gone(server):
+    """imaplib reports a lost connection as an IMAP error, which `select` reads as the
+    server refusing the folder: the sync would then have treated INBOX as lost."""
+    mailbox = server(EXAMINE={1, 2, 3})
+    backend = ImapBackend(mailbox.account(), **QUICK)
+
+    with pytest.raises(MailboxUnhealthy):
+        backend.select("INBOX")

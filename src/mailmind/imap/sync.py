@@ -5,13 +5,12 @@ IMAP folder can be recreated; when it is, every UID we remember means something 
 everything resting on those UIDs is dead rather than merely out of date.
 
 The orchestration here runs on the event loop; every blocking IMAP call is a dip into a
-thread via :func:`asyncio.to_thread`.  Only plain data crosses that line — never a scope,
-never a session.
+thread through :meth:`~mailmind.db.scope.TenantScope.outside`, with no transaction open
+while it waits.  Only plain data crosses that line — never a scope, never a session.
 """
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import hashlib
 from typing import Protocol
@@ -54,7 +53,8 @@ async def discover_containers(
         )
     }
     out = []
-    for info in await asyncio.to_thread(backend.list_containers):
+    await scope.commit()
+    for info in await scope.outside(backend.list_containers):
         container = existing.get(info.name)
         if container is None:
             container = m.Container(account_id=account.id, name=info.name)
@@ -80,7 +80,8 @@ async def discover_containers(
         container.special_use = info.special_use
         container.selectable = info.selectable
         out.append(container)
-    await scope.flush()
+    # Whatever runs next asks the mailbox, which happens outside any transaction.
+    await scope.commit()
     return out
 
 
@@ -114,7 +115,8 @@ async def sync_container(
     force_full: bool = False,
     progress: SyncProgress | None = None,
 ) -> SyncReport:
-    selected = await asyncio.to_thread(backend.select, container.name, readonly=True)
+    await scope.commit()
+    selected = await scope.outside(backend.select, container.name, readonly=True)
 
     identity_broken = (
         container.uidvalidity is not None and selected.uidvalidity != container.uidvalidity
@@ -122,13 +124,16 @@ async def sync_container(
     killed = 0
     if identity_broken:
         killed = await break_identity(scope, container, selected.uidvalidity)
+        # Whole on its own: a run cut short after this finds the new UIDVALIDITY and no
+        # HIGHESTMODSEQ, and reads the folder end to end.
+        await scope.commit()
         force_full = True
 
     use_condstore = (
         not force_full
         and container.highestmodseq is not None
         and selected.highestmodseq is not None
-        and "CONDSTORE" in await asyncio.to_thread(backend.capabilities)
+        and "CONDSTORE" in await scope.outside(backend.capabilities)
     )
 
     added = updated = 0
@@ -149,7 +154,7 @@ async def sync_container(
             progress.messages_absorbed(len(infos))
 
     if use_condstore:
-        changed = await asyncio.to_thread(
+        changed = await scope.outside(
             backend.fetch_changed_since, container.name, container.highestmodseq
         )
         full = False
@@ -162,14 +167,12 @@ async def sync_container(
         # Asked for in batches so that progress is something that happens during a long
         # folder rather than after it. The UID list is wanted again below to see what
         # left, so it is fetched once and passed on.
-        present = await asyncio.to_thread(backend.all_uids, container.name)
+        present = await scope.outside(backend.all_uids, container.name)
         if progress is not None:
             progress.folder_started(container.name, len(present))
         for start in range(0, len(present), FETCH_BATCH):
             batch = present[start : start + FETCH_BATCH]
-            await absorb(
-                await asyncio.to_thread(backend.fetch_envelopes, container.name, batch)
-            )
+            await absorb(await scope.outside(backend.fetch_envelopes, container.name, batch))
 
     vanished = await _mark_vanished(scope, container, backend, full=full, present=present)
 
@@ -313,7 +316,7 @@ async def _mark_vanished(
     it gets applied to a UID that now means something else.
     """
     if present is None:
-        present = await asyncio.to_thread(backend.all_uids, container.name)
+        present = await scope.outside(backend.all_uids, container.name)
     present = set(present)
     live = await scope.all(
         sa.select(m.Placement).where(
@@ -341,7 +344,8 @@ async def fetch_and_cache_body(
     budget_bytes: int,
 ) -> str:
     """Pull a body on demand, and recompute the mechanical findings now there is one."""
-    raw = await asyncio.to_thread(backend.fetch_raw, container.name, placement.uid)
+    await scope.commit()
+    raw = await scope.outside(backend.fetch_raw, container.name, placement.uid)
     parsed = parse_message(raw)
     message = await scope.get(m.Message, placement.message_id)
     await cache.record_mechanical_assessment(scope, message, parsed)

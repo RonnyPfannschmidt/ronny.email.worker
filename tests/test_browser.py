@@ -1,7 +1,6 @@
 """What only a browser can see: where the page is, what is open, what got replaced.
 
-Not in the default environment, and needs Chrome:
-``uv run --with playwright python -m pytest tests/test_browser.py``.
+Needs Chrome, and the interface built.
 """
 
 from __future__ import annotations
