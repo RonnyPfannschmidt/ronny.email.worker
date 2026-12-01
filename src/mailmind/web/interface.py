@@ -8,6 +8,7 @@ views show, as data, with the changes they ask for and the stream that says what
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from pathlib import Path
@@ -37,6 +38,13 @@ VIEWS = (
     "/mail/{container_id:int}",
     "/mail/message/{message_id:int}",
 )
+
+log = logging.getLogger("mailmind.web")
+
+#: A browser opens at most six connections to one host, and each open tab holds one of
+#: them for its event stream.  From this many on, the next tab's requests may queue
+#: behind them and never reach here.
+CROWDED = 5
 
 #: How many messages one folder page shows.  Not the agent's bounded-observation limit
 #: (05): that one is about a model asking for more than it can read, and this is a person
@@ -535,11 +543,17 @@ def mount(app, service, render, chrome, changes, reviewer, *, csrf: str, csp: st
             await scope.commit()
         return {"bundle_id": bundle_id}
 
+    streams = 0
+
     @app.get("/api/events")
     async def events(request: Request) -> StreamingResponse:
         async def stream():  # noqa: ANN202
+            nonlocal streams
             hub = request.app.state.task_runner.hub
             queue = hub.subscribe()
+            streams += 1
+            say = log.warning if streams >= CROWDED else log.info
+            say("event stream opened (%d open)", streams)
             try:
                 # Subscribed first, so what happens while the page reads is not missed.
                 yield "event: ready\ndata: {}\n\n"
@@ -558,5 +572,7 @@ def mount(app, service, render, chrome, changes, reviewer, *, csrf: str, csp: st
                         yield f"event: task\ndata: {json.dumps(view)}\n\n"
             finally:
                 hub.unsubscribe(queue)
+                streams -= 1
+                log.info("event stream closed (%d open)", streams)
 
         return StreamingResponse(stream(), media_type="text/event-stream")
