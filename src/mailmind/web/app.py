@@ -35,6 +35,7 @@ from mailmind.mcp import oauth
 from mailmind.mcp import server as mcp_server
 from mailmind.service import Service
 from mailmind.web import interface
+from mailmind.web.watch import SlowRequests
 from mailmind.worker import TaskRunner
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -690,6 +691,8 @@ def create_app(
                 await scope.commit()
         return RedirectResponse("/agents", status_code=303)
 
+    # Added last, so outermost: the wait it times includes every other middleware's.
+    app.add_middleware(SlowRequests)
     return app
 
 
