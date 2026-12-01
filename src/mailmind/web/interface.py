@@ -8,6 +8,7 @@ views show, as data, with the changes they ask for and the stream that says what
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Annotated
@@ -23,7 +24,8 @@ from mailmind.suggest import staleness
 from mailmind.worker import QueueChanged
 
 #: What ``npm run build`` in frontend/ writes: index.html, and /_app beside it.
-UI = Path(__file__).parent / "static" / "ui"
+#: ``MAILMIND_UI`` points both at another directory, for a build that must not go live.
+UI = Path(os.environ.get("MAILMIND_UI") or Path(__file__).parent / "static" / "ui")
 
 #: The addresses that are views of the one page.  A reload or a pasted link lands on any of
 #: them, so each answers with the shell and the browser draws the view.

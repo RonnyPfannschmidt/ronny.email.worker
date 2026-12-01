@@ -7,6 +7,7 @@
   import Decision from "#lib/Decision.svelte";
   import FolderItem from "#lib/FolderItem.svelte";
   import Item from "#lib/Item.svelte";
+  import { screen } from "#lib/screen.svelte.js";
   import { when } from "#lib/when.js";
 
   const bundleId = Number(page.params.id);
@@ -147,7 +148,7 @@
 
   function key(event) {
     if (event.key !== "n" || !next || event.ctrlKey || event.altKey || event.metaKey) return;
-    if (event.target.matches("input, textarea, select")) return;
+    if (event.target.matches("input:not([type=checkbox]), textarea, select")) return;
     event.preventDefault();
     goto(`/bundle/${next}`);
   }
@@ -167,8 +168,8 @@
   <p class="muted">loading</p>
 {:else}
   <p class="small muted">
-    <a href="/">the queue</a>
-    {#if next}· <a href="/bundle/{next}" class="next">next waiting bundle</a> (n){/if}
+    {#if !screen.wide}<a href="/">the queue</a>{#if next} · {/if}{/if}
+    {#if next}<a href="/bundle/{next}" class="next">next waiting bundle</a> (n){/if}
   </p>
   <h1 class="effect">
     {folders ? "discard" : bundle.operation}{bundle.flag ? ` ${bundle.flag}` : ""}

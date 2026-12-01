@@ -2,8 +2,9 @@ import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig } from "vite";
 
-// The package serves this: index.html for every page, /_app for the rest.
-const OUT = "../src/mailmind/web/static/ui";
+// The package serves this: index.html for every page, /_app for the rest.  A checkout that
+// is also the running service builds a branch elsewhere, and its tests read it from there.
+const OUT = process.env.MAILMIND_UI || "../src/mailmind/web/static/ui";
 
 export default defineConfig({
   plugins: [

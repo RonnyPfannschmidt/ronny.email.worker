@@ -973,3 +973,66 @@ async def test_n_moves_on_to_the_next_waiting_bundle(page, bundle_at):
     await page.keyboard.press("n")
     await page.wait_for_url("**/bundle/9999")
     await page.get_by_text("There is no bundle 9999.").wait_for()
+
+
+async def test_wide_the_queue_stays_beside_the_bundle_it_opens(page, bundle_at):
+    base, first, backend = bundle_at
+    async with another_process(backend) as scope:
+        bundle, producer = await _mine(scope, first)
+        account = await scope.get(m.Account, bundle.account_id)
+        ids = await scope.all(sa.select(m.Message.id).order_by(m.Message.id))
+        made = []
+        for summary in ("second", "third"):
+            made.append(
+                await suggest.propose_bundle(
+                    scope,
+                    producer=producer,
+                    account=account,
+                    operation=m.Operation.add_flag,
+                    flag="\\Seen",
+                    message_ids=ids[:2],
+                    summary=summary,
+                    reason="r",
+                )
+            )
+        await scope.commit()
+
+    await page.set_viewport_size({"width": 1600, "height": 900})
+    await page.goto(f"{base}/")
+    aside = page.locator("aside")
+    await aside.get_by_label(f"choose bundle {first}", exact=True).wait_for()
+    await page.get_by_text("Pick a bundle on the left").wait_for()
+    await page.evaluate("document.querySelector('aside table').dataset.mark = 1")
+    order = await aside.locator("tbody input").evaluate_all("boxes => boxes.map(b => +b.value)")
+    assert sorted(order) == sorted([first, *(each.id for each in made)])
+    top, middle, bottom = order
+    here = "Number(document.activeElement.value)"
+    current = aside.locator("tr[aria-current=page] input")
+
+    async def landed(bundle_id: int) -> None:
+        await page.wait_for_url(f"**/bundle/{bundle_id}")
+        await page.locator("main h1").wait_for()
+        assert await current.get_attribute("value") == str(bundle_id)
+
+    await page.keyboard.press("j")
+    await landed(top)
+    await page.keyboard.press("j")
+    await landed(middle)
+    assert await page.evaluate(here) == middle
+    # The bundle page's own `n` moves the list's place with it, and the keys go on from there.
+    await page.keyboard.press("n")
+    await landed(bottom)
+    await page.keyboard.press("k")
+    await landed(middle)
+    assert await page.evaluate("document.querySelector('aside table').dataset.mark") == "1", (
+        "the list was drawn again"
+    )
+
+    await page.keyboard.press("Enter")
+    assert await page.evaluate("document.activeElement.tagName") == "MAIN"
+
+    # Narrow, the same address is the bundle alone, with the way back to the queue.
+    await page.set_viewport_size({"width": 1100, "height": 900})
+    await aside.wait_for(state="detached")
+    await page.get_by_role("link", name="the queue").wait_for()
+    assert page.problems == []
