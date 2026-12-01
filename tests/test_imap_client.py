@@ -107,8 +107,15 @@ class Server:
     ever comes back.
     """
 
-    def __init__(self, silent: dict[str, set[int]]) -> None:
+    def __init__(
+        self,
+        silent: dict[str, set[int]],
+        caps: bytes = b"IMAP4rev1",
+        answers: dict[str, bytes] | None = None,
+    ) -> None:
         self.silent = silent
+        self.caps = caps
+        self.answers = answers or {}
         self.seen: list[tuple[int, str]] = []
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.port = self._listener.getsockname()[1]
@@ -130,13 +137,15 @@ class Server:
         with connection, connection.makefile("rb") as lines:
             connection.sendall(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")
             for line in lines:
-                tag, command = line.split()[:2]
+                tag, *words = line.split()
+                command = b" ".join(words[:2] if words[0].upper() == b"UID" else words[:1])
                 command = command.decode().upper()
                 self.seen.append((number, command))
                 if number in self.silent.get(command, ()):
                     continue
                 if command == "CAPABILITY":
-                    connection.sendall(b"* CAPABILITY IMAP4rev1\r\n")
+                    connection.sendall(b"* CAPABILITY " + self.caps + b"\r\n")
+                connection.sendall(self.answers.get(command, b""))
                 if command == "LIST":
                     connection.sendall(b'* LIST () "/" INBOX\r\n')
                 connection.sendall(tag + b" OK done\r\n")
@@ -159,8 +168,8 @@ def server(monkeypatch):
     monkeypatch.setenv("X", "secret")
     servers = []
 
-    def start(**silent: set[int]) -> Server:
-        servers.append(Server(silent))
+    def start(caps: bytes = b"IMAP4rev1", answers=None, **silent: set[int]) -> Server:  # noqa: ANN001
+        servers.append(Server(silent, caps, answers))
         return servers[-1]
 
     yield start
@@ -211,3 +220,40 @@ def test_a_timeout_while_selecting_is_not_a_folder_that_is_gone(server):
 
     with pytest.raises(MailboxUnhealthy):
         backend.select("INBOX")
+
+
+CONDSTORE = {
+    "caps": b"IMAP4rev1 CONDSTORE",
+    "answers": {
+        "EXAMINE": b"* 3 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [HIGHESTMODSEQ 20] ok\r\n"
+    },
+}
+
+
+def test_what_changed_since_a_modseq_is_read_by_uid(server):
+    """imapclient 4 keeps only the answers for messages it can name, and cannot read a
+    range: asking for `1:*` failed every incremental sync with a ValueError."""
+    header = b"Subject: hi\r\n\r\n"
+    answers = {
+        **CONDSTORE["answers"],
+        "UID SEARCH": b"* SEARCH 5 (MODSEQ 12)\r\n",
+        "UID FETCH": b"* 2 FETCH (UID 5 MODSEQ (12) FLAGS (\\Seen) RFC822.SIZE 10 "
+        + b"BODY[HEADER] {%d}\r\n" % len(header)
+        + header
+        + b")\r\n",
+    }
+    mailbox = server(caps=CONDSTORE["caps"], answers=answers)
+    backend = ImapBackend(mailbox.account(), **QUICK)
+
+    [changed] = backend.fetch_changed_since("INBOX", 10)
+    assert (changed.uid, changed.modseq, changed.flags) == (5, 12, ("\\Seen",))
+
+
+def test_nothing_changed_since_a_modseq_fetches_nothing(server):
+    mailbox = server(
+        caps=CONDSTORE["caps"], answers={**CONDSTORE["answers"], "UID SEARCH": b"* SEARCH\r\n"}
+    )
+    backend = ImapBackend(mailbox.account(), **QUICK)
+
+    assert backend.fetch_changed_since("INBOX", 10) == []
+    assert (1, "UID FETCH") not in mailbox.seen
