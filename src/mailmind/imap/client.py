@@ -84,19 +84,14 @@ class ImapBackend:
         self._selected: str | None = None
         self._readonly = True
         self._client: IMAPClient | None = None
+        self._caps: frozenset[str] | None = None
         try:
             self._password = account.login.resolve()
         except ConfigError as exc:
             raise MailboxUnhealthy(f"the password could not be read: {exc}") from exc
-        try:
-            self._connect()
-        except _LOST as exc:
-            # A refused connection, a name that does not resolve, a certificate that does
-            # not cover the host asked for: none of them a fault in this process, and all
-            # of them things the person is told rather than shown a traceback of.
-            raise MailboxUnhealthy(
-                f"cannot reach {account.host}:{account.port}: {exc}"
-            ) from exc
+        # Not connected here: whoever builds a backend may be on the event loop or holding
+        # a transaction, and connecting can take as long as the timeouts allow.  The first
+        # command connects, in the thread every command runs in.
 
     def _connect(self) -> None:
         account = self._account
@@ -138,15 +133,23 @@ class ImapBackend:
         next, never repeated.
         """
         for wait in (*self._backoff, None):
+            connected = self._client is not None
             try:
-                if self._client is None:
+                if not connected:
                     self._connect()
+                    connected = True
                 return getattr(self._client, command)(*args, **kwargs)
             except _LOST as exc:
                 self._drop()
                 if not resend or wait is None:
+                    # A refused connection, a name that does not resolve, a certificate
+                    # that does not cover the host: things the person is told, not shown
+                    # a traceback of.
+                    where = f"{self._account.host}:{self._account.port}"
                     raise MailboxUnhealthy(
-                        f"lost the connection to {self._account.host} during {command}: {exc}"
+                        f"cannot reach {where}: {exc}"
+                        if not connected
+                        else f"lost the connection to {where} during {command}: {exc}"
                     ) from exc
                 self._sleep(wait)
         raise AssertionError("unreachable")
@@ -162,6 +165,9 @@ class ImapBackend:
     # ------------------------------------------------------------------ reading
 
     def capabilities(self) -> frozenset[str]:
+        if self._caps is None:
+            self._io("noop")  # the cheapest command that connects, which reads them
+        assert self._caps is not None
         return self._caps
 
     def list_containers(self) -> list[ContainerInfo]:
@@ -201,13 +207,13 @@ class ImapBackend:
         if not target:
             return []
         items = list(ENVELOPE_ITEMS)
-        if "CONDSTORE" in self._caps:
+        if "CONDSTORE" in self.capabilities():
             items.append("MODSEQ")
         result = self._io("fetch", target, items)
         return [self._info(uid, data) for uid, data in result.items()]
 
     def fetch_changed_since(self, container: str, modseq: int) -> list[MessageInfo]:
-        if "CONDSTORE" not in self._caps:
+        if "CONDSTORE" not in self.capabilities():
             raise MailboxUnhealthy(
                 "fetch_changed_since needs CONDSTORE, which this server does not offer"
             )
@@ -258,7 +264,7 @@ class ImapBackend:
         unchanged_since: int | None = None,
     ) -> StoreResult:
         self._ensure_selected(container, readonly=False)
-        conditional = unchanged_since is not None and "CONDSTORE" in self._caps
+        conditional = unchanged_since is not None and "CONDSTORE" in self.capabilities()
         try:
             if conditional:
                 changed, detail = self._conditional_store(uid, flags, add, unchanged_since)
@@ -334,7 +340,7 @@ class ImapBackend:
             ):
                 return StoreResult(False, "best_effort", "flags moved")
         try:
-            if "MOVE" in self._caps:
+            if "MOVE" in self.capabilities():
                 self._io("move", [uid], destination, resend=False)
             else:
                 self._io("copy", [uid], destination, resend=False)

@@ -53,9 +53,9 @@ def test_the_spelling_the_client_produces_is_the_one_the_applier_looks_for():
 def test_a_host_that_cannot_be_reached_is_unhealthy_rather_than_a_traceback(monkeypatch):
     """A refused connection, a name that does not resolve, a certificate for another host.
 
-    All of them arrive as OSError from the constructor, and all of them mean the mailbox
-    cannot be reached — which the review UI turns into a banner. Before, it was a 500 and
-    a stack trace in a journal.
+    All of them arrive as OSError on connecting, and all of them mean the mailbox cannot
+    be reached — which the review UI turns into a banner. Before, it was a 500 and a stack
+    trace in a journal.
     """
     monkeypatch.setenv("X", "not-the-password")
     with socket.socket() as probe:  # a port nothing is listening on
@@ -69,9 +69,21 @@ def test_a_host_that_cannot_be_reached_is_unhealthy_rather_than_a_traceback(monk
         use_ssl=False,
         login=Login(username="u", password="env://X"),
     )
+    backend = ImapBackend(account, backoff=(0,))
     with pytest.raises(MailboxUnhealthy) as unreachable:
-        ImapBackend(account)
+        backend.capabilities()
     assert f"cannot reach 127.0.0.1:{port}" in str(unreachable.value)
+
+
+def test_building_a_backend_does_not_wait_on_the_mailbox(server):
+    """It is built on the event loop, sometimes inside a transaction; connecting waits on
+    the network, so it happens with the first command, in the thread that command runs in."""
+    mailbox = server()
+    backend = ImapBackend(mailbox.account(), **QUICK)
+    assert mailbox.seen == []
+
+    assert "IMAP4REV1" in backend.capabilities()
+    assert (1, "LOGIN") in mailbox.seen
 
 
 def test_a_password_that_cannot_be_read_is_unhealthy_too(monkeypatch):
