@@ -34,12 +34,14 @@
   // The review views, wide: the queue on the left stays put while what it opens changes.
   const opened = $derived(page.url.pathname.match(/^\/bundle\/(\d+)$/));
   const paired = $derived(screen.wide && (page.url.pathname === "/" || !!opened));
+  // A folder's listing is a table that uses the room; a message is prose, read at a measure.
+  const roomy = $derived(screen.wide && /^\/mail\/\d+$/.test(page.url.pathname));
 
   // What waits where changes with the queue, so the header follows it too.
   onMount(() => listen(load, null, load));
 </script>
 
-<div class="page" class:paired>
+<div class="page" class:paired class:roomy>
 <nav class="small">
   <a href="/">review queue</a><a href="/mail">mail</a><a href="/accounts">accounts</a>
   <a href="/agents" data-sveltekit-reload>agents</a>
@@ -81,6 +83,9 @@
   .page {
     margin: 0 auto;
     max-width: 62rem;
+  }
+  .roomy {
+    max-width: 120rem;
   }
   .paired {
     max-width: 120rem;
