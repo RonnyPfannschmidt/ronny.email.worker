@@ -1036,3 +1036,22 @@ async def test_wide_the_queue_stays_beside_the_bundle_it_opens(page, bundle_at):
     await aside.wait_for(state="detached")
     await page.get_by_role("link", name="the queue").wait_for()
     assert page.problems == []
+
+
+async def test_wide_a_folder_listing_uses_the_room_and_a_message_keeps_its_measure(
+    page, bundle_at
+):
+    base, _, _ = bundle_at
+    await page.set_viewport_size({"width": 1600, "height": 900})
+    width = "document.querySelector('.page').getBoundingClientRect().width"
+    await page.goto(f"{base}/mail")
+    await page.get_by_role("link", name="INBOX", exact=True).wait_for()
+    tree = await page.evaluate(width)
+    await page.get_by_role("link", name="INBOX", exact=True).click()
+    message = page.locator("a[href^='/mail/message/']").first
+    await message.wait_for()
+    assert await page.evaluate(width) > tree * 1.5
+    await message.click()
+    await page.locator("main h1").wait_for()
+    assert await page.evaluate(width) == tree
+    assert page.problems == []
